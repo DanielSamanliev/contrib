@@ -124,6 +124,14 @@ func (c *Cursor[T]) UnmarshalGQL(v interface{}) error {
 	return nil
 }
 
+// columnForCursor returns the SQL expression for a cursor field.
+func columnForCursor(s *sql.Selector, name string) string {
+	if matches := s.FindSelection(name); len(matches) == 1 {
+		return matches[0]
+	}
+	return s.C(name)
+}
+
 // CursorsPredicate converts the given cursors to predicates.
 func CursorsPredicate[T any](after, before *Cursor[T], idField, field string, direction OrderDirection) []func(s *sql.Selector) {
 	var predicates []func(s *sql.Selector)
@@ -142,16 +150,9 @@ func CursorsPredicate[T any](after, before *Cursor[T], idField, field string, di
 			// because it will be used in the closure.
 			cursor := cursor
 			predicates = append(predicates, func(s *sql.Selector) {
-				s.Where(sql.P(func(b *sql.Builder) {
-					// The predicate function is executed on query generation time.
-					column := s.C(field)
-					// If there is a non-ambiguis match, we use it. That is because
-					// some order terms may append joined information to query selection.
-					if matches := s.FindSelection(field); len(matches) == 1 {
-						column = matches[0]
-					}
-					b.Join(predicate([]string{column, s.C(idField)}, cursor.Value, cursor.ID))
-				}))
+				// Resolve the column before LimitPerRow replaces the selector.
+				// A deferred lookup inside sql.P would see the replacement.
+				s.Where(predicate([]string{columnForCursor(s, field), s.C(idField)}, cursor.Value, cursor.ID))
 			})
 		} else {
 			if direction == OrderDirectionAsc {
@@ -207,26 +208,32 @@ func multiPredicate[T any](cursor *Cursor[T], opts *MultiCursorsOptions) (func(*
 	if len(opts.Directions) != len(opts.Fields) {
 		return nil, fmt.Errorf("orderBy directions length %d do not match orderBy fields length %d", len(opts.Directions), len(opts.Fields))
 	}
+	// Copy the caller's slices. Appending the ID tie-breaker must not leak
+	// into a second cursor built from the same options.
+	fields := append([]string(nil), opts.Fields...)
+	directions := append([]OrderDirection(nil), opts.Directions...)
+	values = append([]any(nil), values...)
 	// Ensure the row value is unique by adding
 	// the ID field, if not already present.
-	if slices.Index(opts.Fields, opts.FieldID) == -1 {
+	if slices.Index(fields, opts.FieldID) == -1 {
 		values = append(values, cursor.ID)
-		opts.Fields = append(opts.Fields, opts.FieldID)
-		opts.Directions = append(opts.Directions, opts.DirectionID)
+		fields = append(fields, opts.FieldID)
+		directions = append(directions, opts.DirectionID)
 	}
 	return func(s *sql.Selector) {
+		// Columns are resolved here, after order funcs have added join aliases.
 		// Given the following terms: x DESC, y ASC, etc. The following predicate will be
 		// generated: (x < x1 OR (x = x1 AND y > y1) OR (x = x1 AND y = y1 AND id > last)).
 		var or []*sql.Predicate
-		for i := range opts.Fields {
+		for i := range fields {
 			var ands []*sql.Predicate
 			for j := 0; j < i; j++ {
-				ands = append(ands, sql.EQ(s.C(opts.Fields[j]), values[j]))
+				ands = append(ands, sql.EQ(columnForCursor(s, fields[j]), values[j]))
 			}
-			if opts.Directions[i] == OrderDirectionAsc {
-				ands = append(ands, sql.GT(s.C(opts.Fields[i]), values[i]))
+			if directions[i] == OrderDirectionAsc {
+				ands = append(ands, sql.GT(columnForCursor(s, fields[i]), values[i]))
 			} else {
-				ands = append(ands, sql.LT(s.C(opts.Fields[i]), values[i]))
+				ands = append(ands, sql.LT(columnForCursor(s, fields[i]), values[i]))
 			}
 			or = append(or, sql.And(ands...))
 		}
